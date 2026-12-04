@@ -1,0 +1,162 @@
+# Builds the Mandam app from the private source (NickAndriam/Mandam, tag vX.Y.Z) on GitHub runners
+# (eas build --local, no EAS cloud build) and publishes the release here with the Android APK.
+# Runs in this public repo so GitHub Actions minutes are free. Logs are public: never print secrets.
+#
+# Started by `pnpm release X.Y.Z` in the source repo (gh workflow run), or by hand:
+#   Actions → build → Run workflow → version.
+#
+# Secrets (set by the repo owner): EXPO_TOKEN (expo.dev access token of nickandriam),
+#   SOURCE_DEPLOY_KEY (private half of a read-only deploy key on NickAndriam/Mandam).
+# Variable (optional): TESTFLIGHT_URL, public TestFlight link written in the notes.
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version X.Y.Z (the tag vX.Y.Z must exist on NickAndriam/Mandam)'
+        required: true
+      ios:
+        description: 'Also build iOS and send it to TestFlight'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  TAG: v${{ inputs.version }}
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check version
+        run: |
+          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::version must be X.Y.Z"; exit 1; }
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "::error::$TAG is already published"; exit 1; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v4
+        with:
+          repository: NickAndriam/Mandam
+          ref: v${{ inputs.version }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.8.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/mobile/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+      - name: Install
+        working-directory: src/mobile
+        run: pnpm install --frozen-lockfile
+      - name: Check production config
+        working-directory: src/mobile
+        run: |
+          eas env:pull --environment production --path "$RUNNER_TEMP/prod.env" --non-interactive >/dev/null
+          for v in EXPO_PUBLIC_SUPABASE_URL EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY; do
+            grep -q "^$v=." "$RUNNER_TEMP/prod.env" || { echo "::error::$v is missing in the EAS production environment"; exit 1; }
+          done
+          rm "$RUNNER_TEMP/prod.env"
+      - name: Set version
+        working-directory: src/mobile
+        run: node scripts/set-version.js "$VERSION"
+      - name: Build APK
+        working-directory: src/mobile
+        run: eas build --local --non-interactive --platform android --profile release --output "$GITHUB_WORKSPACE/out/mandam-$TAG.apk"
+      - name: Release notes
+        env:
+          TESTFLIGHT_URL: ${{ vars.TESTFLIGHT_URL }}
+        run: |
+          {
+            echo "## Nouveautés"
+            if [ -f "src/mobile/release-notes/$TAG.md" ]; then cat "src/mobile/release-notes/$TAG.md"; else echo "Améliorations et corrections."; fi
+            echo
+            echo "## Installer"
+            echo "**Android** : téléchargez \`mandam-$TAG.apk\` ci-dessous, ouvrez-le et autorisez l'installation depuis cette source si le téléphone le demande."
+            echo
+            if [ -n "$TESTFLIGHT_URL" ]; then
+              echo "**iPhone** : installez TestFlight depuis l'App Store, puis ouvrez $TESTFLIGHT_URL"
+            else
+              echo "**iPhone** : bientôt disponible."
+            fi
+          } > out/notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: out/
+          retention-days: 1
+          if-no-files-found: error
+
+  ios:
+    if: inputs.ios
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: NickAndriam/Mandam
+          ref: v${{ inputs.version }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.8.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: src/mobile/pnpm-lock.yaml
+      - uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+      - name: Install
+        working-directory: src/mobile
+        run: pnpm install --frozen-lockfile
+      - name: Set version
+        working-directory: src/mobile
+        run: node scripts/set-version.js "$VERSION"
+      - name: Build IPA
+        working-directory: src/mobile
+        run: eas build --local --non-interactive --platform ios --profile release --output "$RUNNER_TEMP/mandam.ipa"
+      - name: Send to TestFlight
+        working-directory: src/mobile
+        run: eas submit --non-interactive --platform ios --profile release --path "$RUNNER_TEMP/mandam.ipa"
+
+  release:
+    needs: android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" "mandam-$TAG.apk" -R "$GITHUB_REPOSITORY" --target main \
+            --title "Mandam $VERSION" --notes-file notes.md
